@@ -3,6 +3,7 @@ import glob
 import io
 import math
 import time
+import urllib.parse
 
 import matplotlib
 
@@ -14,6 +15,9 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+# ★問い合わせ先メールアドレス（ご自身のアドレスに変更してください）
+SUPPORT_EMAIL = 'airasahi.11th@gmail.com'
 
 # サーバーフォントの読み込み
 for font_path in glob.glob('/usr/share/fonts/**/*.[o|t]tf', recursive=True):
@@ -166,7 +170,7 @@ def fetch_weather_data(lat, lon, model_code):
         f'wind_direction_{h}hPa',
     ])
 
-  last_error = None
+  errors = []
   for url in urls:
     params = {
         'latitude': lat,
@@ -175,14 +179,19 @@ def fetch_weather_data(lat, lon, model_code):
         'wind_speed_unit': 'kn',
         'timezone': 'Asia/Tokyo',
     }
-    try:
-      resp = requests.get(url, params=params, timeout=10)
-      resp.raise_for_status()
-      return resp.json()
-    except Exception as e:
-      last_error = e
-      continue
-  raise last_error
+    for attempt in range(2):
+      try:
+        resp = requests.get(url, params=params, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get('error'):
+          raise RuntimeError(data.get('reason', 'API error response'))
+        return data
+      except Exception as e:
+        errors.append(f'{url} (試行{attempt + 1}): {type(e).__name__}: {e}')
+        time.sleep(0.5 * (attempt + 1))
+
+  raise RuntimeError(' / '.join(errors))
 
 
 def get_raw_var_value(hourly_dict, var_prefix, hpa_str, idx):
@@ -452,6 +461,29 @@ def render_runway_html(progress_pct, is_takeoff=False):
     """
 
 
+def build_mailto_link(
+    email_to,
+    model_code,
+    target_datetime,
+    error_detail='',
+    reported_at='',
+):
+  subject = f'[Winds Aloft] エラー報告 ({model_code} / {target_datetime.strftime("%Y-%m-%d %H:00")})'
+  body_lines = [
+      'Winds Aloft 予想風アプリにてエラーが発生したため報告します。',
+      '',
+      f'・報告日時: {reported_at or "未記録"}',
+      f'・選択モデル: {model_code}',
+      f'・対象日時: {target_datetime.strftime("%Y年%m月%d日 %H:00 JST")}',
+      f'・エラー内容: {error_detail or "（画面に表示されたエラー内容をここに記載してください）"}',
+  ]
+  query = urllib.parse.urlencode(
+      {'subject': subject, 'body': '\n'.join(body_lines)},
+      quote_via=urllib.parse.quote,
+  )
+  return f'mailto:{email_to}?{query}'
+
+
 # --- Streamlit 画面構成 ---
 st.set_page_config(page_title='🛫Winds Aloft 予想風作成🛫', layout='wide')
 
@@ -460,6 +492,20 @@ st.markdown(
     <style>
     html, body, [class*="css"] { font-family: 'Meiryo', 'Meiryo UI', 'Hiragino Kaku Gothic ProN', sans-serif !important; }
     div[data-baseweb="select"], div[data-baseweb="input"] { cursor: pointer !important; }
+    .mail-report-btn {
+        display: inline-block;
+        background-color: #1A365D;
+        color: #FFFFFF !important;
+        text-decoration: none !important;
+        padding: 8px 16px;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: bold;
+        margin-top: 6px;
+    }
+    .mail-report-btn:hover {
+        background-color: #2B6CB0;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -475,6 +521,10 @@ if 'info_text' not in st.session_state:
   st.session_state.info_text = ''
 if 'current_fig' not in st.session_state:
   st.session_state.current_fig = None
+if 'last_error' not in st.session_state:
+  st.session_state.last_error = ''
+if 'last_error_at' not in st.session_state:
+  st.session_state.last_error_at = ''
 
 jst = timezone(timedelta(hours=9))
 now_jst = datetime.now(jst)
@@ -528,6 +578,8 @@ target_datetime = datetime.combine(
 ) + timedelta(hours=selected_hour)
 
 if st.button('データ取得＆予想風を作成', type='primary'):
+  st.session_state.last_error = ''
+  st.session_state.last_error_at = ''
   loading_container = st.container()
 
   with loading_container:
@@ -557,14 +609,15 @@ if st.button('データ取得＆予想風を作成', type='primary'):
         rows = process_location_data(data_json, target_datetime)
         all_location_data[loc['name']] = rows
       except Exception as e:
-        st.error(
-            f"{loc['name']} のデータ取得に失敗しました。"
-            ' 時間をおいて再試行してください。'
+        err_msg = f"{loc['name']} のデータ取得に失敗しました。詳細: {e}"
+        st.session_state.last_error = err_msg
+        st.session_state.last_error_at = datetime.now(jst).strftime(
+            '%Y年%m月%d日 %H:%M JST'
         )
+        st.error(err_msg)
         has_error = True
         break
 
-      # キャッシュ読み込み時でも画面にアニメーションを反映させる演出ウエイト
       time.sleep(0.18)
 
     # 3. 図面・PDF生成（テイクオフ準備 90% 〜 離陸 100%）
@@ -599,7 +652,6 @@ if st.button('データ取得＆予想風を作成', type='primary'):
       )
       st.session_state.current_fig = fig
 
-      # 離陸（テイクオフ）アニメーション
       plane_box.markdown(
           render_runway_html(100, is_takeoff=True), unsafe_allow_html=True
       )
@@ -607,7 +659,27 @@ if st.button('データ取得＆予想風を作成', type='primary'):
       time.sleep(0.6)
 
   loading_container.empty()
-  st.rerun()
+  if not has_error:
+    st.rerun()
+
+# 直近のエラーがある場合の報告ボタン
+if st.session_state.last_error:
+  mailto_err = build_mailto_link(
+      email_to=SUPPORT_EMAIL,
+      model_code=model_code,
+      target_datetime=target_datetime,
+      error_detail=st.session_state.last_error,
+      reported_at=st.session_state.last_error_at,
+  )
+  st.markdown(
+      f"""
+      <div style="background-color:#FFF5F5; border:1px solid #FEB2B2; padding:12px 16px; border-radius:8px; margin:10px 0;">
+          <b>エラーが報告されました</b>（問い合わせ先: <code>{SUPPORT_EMAIL}</code>）<br>
+          <a class="mail-report-btn" href="{mailto_err}">✉️ エラーをメールで報告する</a>
+      </div>
+      """,
+      unsafe_allow_html=True,
+  )
 
 if st.session_state.pdf_bytes:
   st.markdown(
@@ -624,3 +696,22 @@ if st.session_state.pdf_bytes:
 
   if st.session_state.current_fig:
     st.pyplot(st.session_state.current_fig, clear_figure=True)
+
+# ページ下部の問い合わせ先案内
+st.divider()
+mailto_general = build_mailto_link(
+    email_to=SUPPORT_EMAIL,
+    model_code=model_code,
+    target_datetime=target_datetime,
+    error_detail=st.session_state.last_error,
+    reported_at=datetime.now(jst).strftime('%Y年%m月%d日 %H:%M JST'),
+)
+st.markdown(
+    f"""
+    <div style="font-size:13px; color:#4A5568;">
+        不具合・エラー時の問い合わせ先: <b>{SUPPORT_EMAIL}</b><br>
+        <a class="mail-report-btn" href="{mailto_general}">✉️ 問い合わせ・エラー報告メールを作成</a>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
