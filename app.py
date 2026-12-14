@@ -17,6 +17,7 @@ import requests
 import streamlit as st
 
 SUPPORT_EMAIL = 'airasahi.11th@gmail.com'
+APP_URL = 'https://5kvkrbizqvmxcyb.streamlit.app/'
 
 # サーバーフォントの読み込み
 for font_path in glob.glob('/usr/share/fonts/**/*.[o|t]tf', recursive=True):
@@ -469,6 +470,32 @@ def build_simple_report_mailto(email_to: str) -> str:
   )
   return f'mailto:{email_to}?{query}'
 
+
+# 毎日 3:00 JST (18:00 UTC) 頃にバックグラウンドでアプリURLへ軽くpingを送る
+@st.cache_resource
+def start_daily_3am_wakeup():
+  import threading
+
+  def _wakeup_loop():
+    jst = timezone(timedelta(hours=9))
+    while True:
+      now_jst = datetime.now(jst)
+      next_run = now_jst.replace(hour=3, minute=0, second=0, microsecond=0)
+      if next_run <= now_jst:
+        next_run += timedelta(days=1)
+      sleep_sec = max(1.0, (next_run - now_jst).total_seconds())
+      time.sleep(sleep_sec)
+      try:
+        requests.get(APP_URL, timeout=30)
+      except Exception:
+        pass
+
+  t = threading.Thread(target=_wakeup_loop, daemon=True)
+  t.start()
+  return True
+
+
+start_daily_3am_wakeup()
 
 # --- Streamlit 画面構成 ---
 st.set_page_config(page_title='🛫Winds Aloft 予想風作成🛫', layout='wide')
